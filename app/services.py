@@ -8,18 +8,29 @@ from .models import Store, BusinessHours, StoreStatus
 import io
 
 class UptimeCalculator:
+    """Calculates store uptime and downtime based on business hours and status data."""
+    
     def __init__(self, db: Session):
         self.db = db
         
     def _parse_time(self, time_str: str) -> int:
+        """Parse time string (HH:MM or HH:MM:SS) and convert to minutes since midnight."""
         hours, minutes = map(int, time_str.split(':'))
         return hours * 60 + minutes
     
     def _is_within_business_hours(self, utc_time: datetime, store: Store, business_hours: List[BusinessHours]) -> bool:
+        """Check if a given UTC time falls within the store's business hours."""
         if not business_hours:
             return True
             
-        store_tz = pytz.timezone(store.timezone_str or "America/Chicago")
+        try:
+            store_tz = pytz.timezone(store.timezone_str or "America/Chicago")
+        except pytz.exceptions.UnknownTimeZoneError:
+            print(f"Unknown timezone for store {store.store_id}: {store.timezone_str}, using America/Chicago")
+            store_tz = pytz.timezone("America/Chicago")
+        except Exception as e:
+            print(f"Error setting timezone for store {store.store_id}: {e}, using America/Chicago")
+            store_tz = pytz.timezone("America/Chicago")
         local_time = utc_time.astimezone(store_tz)
         day_of_week = local_time.weekday()
         
@@ -38,7 +49,14 @@ class UptimeCalculator:
                         return True
         return False
     
+    def _ensure_timezone_aware(self, dt: datetime) -> datetime:
+        """Ensure datetime object is timezone-aware."""
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt
+    
     def _calculate_uptime_for_interval(self, store: Store, start_time: datetime, end_time: datetime):
+        """Calculate uptime and downtime for a specific time interval."""
         # 1) Business hours for this store
         business_hours = (
             self.db.query(BusinessHours)
@@ -46,7 +64,14 @@ class UptimeCalculator:
             .all()
         )
 
-        store_tz = pytz.timezone(store.timezone_str or "America/Chicago")
+        try:
+            store_tz = pytz.timezone(store.timezone_str or "America/Chicago")
+        except pytz.exceptions.UnknownTimeZoneError:
+            print(f"Unknown timezone for store {store.store_id}: {store.timezone_str}, using America/Chicago")
+            store_tz = pytz.timezone("America/Chicago")
+        except Exception as e:
+            print(f"Error setting timezone for store {store.store_id}: {e}, using America/Chicago")
+            store_tz = pytz.timezone("America/Chicago")
 
         # Build business-hour intervals in UTC between [start_time, end_time)
         if not business_hours:
@@ -55,33 +80,71 @@ class UptimeCalculator:
         else:
             bh_intervals = []
             # walk day by day in the store's local time
-            local_start_date = start_time.astimezone(store_tz).date()
-            local_end_date = end_time.astimezone(store_tz).date()
-            day = local_start_date
-            while day <= local_end_date:
-                weekday = day.weekday()  # 0=Mon
-                for bh in business_hours:
-                    if bh.day_of_week != weekday:
-                        continue
-                    # parse local start/end
-                    # support "HH:MM" or "HH:MM:SS"
-                    def _parse_local(tstr: str) -> time:
+        # Ensure both times are timezone-aware
+        start_time = self._ensure_timezone_aware(start_time)
+        end_time = self._ensure_timezone_aware(end_time)
+            
+        local_start_date = start_time.astimezone(store_tz).date()
+        local_end_date = end_time.astimezone(store_tz).date()
+        day = local_start_date
+        while day <= local_end_date:
+            weekday = day.weekday()  # 0=Mon
+            
+            # Get all business hours for this specific day
+            day_business_hours = [bh for bh in business_hours if bh.day_of_week == weekday]
+            
+            if not day_business_hours:
+                day += timedelta(days=1)
+                continue
+                
+            # Process all business hours for this day together
+            day_intervals = []
+            for bh in day_business_hours:
+                # Validate day_of_week is within valid range (0-6)
+                if not isinstance(bh.day_of_week, int) or bh.day_of_week < 0 or bh.day_of_week > 6:
+                    print(f"Invalid day_of_week for store {store.store_id}: {bh.day_of_week}")
+                    continue
+                    
+                # parse local start/end
+                # support "HH:MM" or "HH:MM:SS"
+                def _parse_local(tstr: str) -> time:
+                    try:
                         parts = [int(p) for p in tstr.split(":")]
-                        return time(*parts) if len(parts) == 3 else time(parts[0], parts[1], 0)
+                        if len(parts) >= 2 and len(parts) <= 3:
+                            if len(parts) == 3:
+                                return time(parts[0], parts[1], parts[2])
+                            else:
+                                return time(parts[0], parts[1], 0)
+                        else:
+                            raise ValueError(f"Invalid time format: {tstr}")
+                    except (ValueError, IndexError) as e:
+                        raise ValueError(f"Invalid time format '{tstr}': {e}")
 
+                # Skip if time strings are empty or None
+                if not bh.start_time_local or not bh.end_time_local:
+                    print(f"Skipping business hours for store {store.store_id}, day {day}: empty time strings")
+                    continue
+                    
+                try:
                     local_s = store_tz.localize(datetime.combine(day, _parse_local(bh.start_time_local)))
                     local_e = store_tz.localize(datetime.combine(day, _parse_local(bh.end_time_local)))
+                except Exception as e:
+                    print(f"Error parsing time for store {store.store_id}, day {day}, start_time {bh.start_time_local}, end_time {bh.end_time_local}: {e}")
+                    continue
 
-                    # handle overnight window
-                    if local_e <= local_s:
-                        local_e = local_e + timedelta(days=1)
+                # handle overnight window
+                if local_e <= local_s:
+                    local_e = local_e + timedelta(days=1)
 
-                    # convert to UTC and clip to [start_time, end_time)
-                    s_utc = max(local_s.astimezone(pytz.UTC), start_time)
-                    e_utc = min(local_e.astimezone(pytz.UTC), end_time)
-                    if s_utc < e_utc:
-                        bh_intervals.append((s_utc, e_utc))
-                day += timedelta(days=1)
+                # convert to UTC and clip to [start_time, end_time)
+                s_utc = max(local_s.astimezone(timezone.utc), start_time)
+                e_utc = min(local_e.astimezone(timezone.utc), end_time)
+                if s_utc < e_utc:
+                    day_intervals.append((s_utc, e_utc))
+            
+            # Add all intervals for this day to the main list
+            bh_intervals.extend(day_intervals)
+            day += timedelta(days=1)
 
         if not bh_intervals:
             return 0.0, 0.0
@@ -108,6 +171,10 @@ class UptimeCalculator:
             .order_by(StoreStatus.timestamp_utc.desc())
             .first()
         )
+        
+        # Ensure seed timestamp is timezone-aware if it exists
+        if seed:
+            seed.timestamp_utc = self._ensure_timezone_aware(seed.timestamp_utc)
 
         uptime_min = 0.0
         downtime_min = 0.0
@@ -134,7 +201,7 @@ class UptimeCalculator:
 
             # Iterate status changes that occur inside this BH interval
             for rec in records:
-                ts = rec.timestamp_utc
+                ts = self._ensure_timezone_aware(rec.timestamp_utc)
                 if ts <= bh_start:
                     # before this BH: keep updating current_status so we carry the latest into the BH
                     current_status = rec.status
@@ -155,6 +222,10 @@ class UptimeCalculator:
         return round(uptime_min, 2), round(downtime_min, 2)
     
     def calculate_store_uptime(self, store: Store, current_time: datetime) -> Dict[str, float]:
+        """Calculate uptime/downtime for last hour, day, and week."""
+        # Ensure current_time is timezone-aware
+        current_time = self._ensure_timezone_aware(current_time)
+            
         last_hour_start = current_time - timedelta(hours=1)
         last_day_start = current_time - timedelta(days=1)
         last_week_start = current_time - timedelta(weeks=1)
@@ -173,17 +244,17 @@ class UptimeCalculator:
         }
     
     def generate_uptime_report(self, current_time: datetime) -> str:
+        """Generate CSV report of uptime/downtime for all stores."""
         try:
             if current_time is None:
                 max_ts = self.db.query(func.max(StoreStatus.timestamp_utc)).scalar()
                 if isinstance(max_ts, tuple):
                     max_ts = max_ts[0]
 
-                current_time = max_ts or datetime.utcnow().replace(tzinfo=timezone.utc)
+                current_time = max_ts or datetime.now(timezone.utc)
 
-            # Ensure timezone-aware
-            if current_time.tzinfo is None:
-                current_time = current_time.replace(tzinfo=timezone.utc)
+                    # Ensure timezone-aware
+            current_time = self._ensure_timezone_aware(current_time)
 
             stores = self.db.query(Store).all()
             report_data = []
@@ -208,10 +279,13 @@ class UptimeCalculator:
 
 
 class DataIngestionService:
+    """Service for ingesting CSV data into the database."""
+    
     def __init__(self, db: Session):
         self.db = db
     
     def ingest_store_data(self, csv_content: str):
+        """Ingest CSV data containing store information, business hours, or status data."""
         df = pd.read_csv(io.StringIO(csv_content))
         
         for _, row in df.iterrows():

@@ -4,7 +4,7 @@ import io
 import os
 from sqlalchemy.orm import Session
 from .models import Store, BusinessHours, StoreStatus
-from datetime import datetime
+from datetime import datetime, timezone
 
 def load_csv_data_from_folder(db: Session, data_folder: str):
     csv_files = [f for f in os.listdir(data_folder) if f.endswith('.csv')]
@@ -58,7 +58,7 @@ def load_csv_data(db: Session, zip_file_path: str):
 def load_store_status_data(db: Session, df: pd.DataFrame):
     for _, row in df.iterrows():
         store_id = row['store_id']
-        timestamp = pd.to_datetime(row['timestamp_utc'])
+        timestamp = pd.to_datetime(row['timestamp_utc']).replace(tzinfo=timezone.utc)
         status = row['status']
         
         store = db.query(Store).filter(Store.store_id == store_id).first()
